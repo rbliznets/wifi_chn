@@ -11,11 +11,13 @@
 
 #if CONFIG_WIFICHN_OTA
 
+#include <atomic>
 #include <cstdio>
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 #include "unity.h"
 #include "esp_err.h"
+#include "esp_event.h"
 #include "esp_log.h"
 #include "nvs_flash.h"
 #include "WiFiStation.h"
@@ -128,6 +130,47 @@ TEST_CASE("WiFiStation wifi_ota connect", "[wifi_chn]")
     WiFiStation::Instance()->stopOta();
     WiFiStation::free();
     vTaskDelay(pdMS_TO_TICKS(100));
+}
+
+namespace
+{
+std::atomic<unsigned> lifecycleCallbacks{0};
+constexpr unsigned eventTaskCallback = 1;
+constexpr unsigned otaWorkerCallback = 2;
+
+void cancelFromOtaCallback(uint16_t, int16_t status)
+{
+    if (status != 1 && status != 100 && status != 102)
+        return;
+
+    auto *station = WiFiStation::Instance();
+    const bool otaStopDeferred = !station->stopOta();
+    const bool stationStopDeferred = !station->stop();
+    WiFiStation::free();
+    if (otaStopDeferred && stationStopDeferred && WiFiStation::isRun())
+        lifecycleCallbacks.fetch_or(status == 1 ? eventTaskCallback : otaWorkerCallback);
+}
+}
+
+TEST_CASE("WiFiStation defers teardown from HTTPS OTA callbacks", "[wifi_chn][ota_lifecycle]")
+{
+    TEST_ASSERT_FALSE(WiFiStation::isRun());
+    const auto loopResult = esp_event_loop_create_default();
+    TEST_ASSERT_TRUE(loopResult == ESP_OK || loopResult == ESP_ERR_INVALID_STATE);
+
+    lifecycleCallbacks.store(0);
+    auto *station = WiFiStation::Instance();
+    // OTA posts START before rejecting this malformed URL; no WiFi or server is needed.
+    TEST_ASSERT_TRUE(station->startOta(cancelFromOtaCallback, "://"));
+    const unsigned bothCallbacks = eventTaskCallback | otaWorkerCallback;
+    for (int tries = 0; tries < 200 && lifecycleCallbacks.load() != bothCallbacks; ++tries)
+        vTaskDelay(pdMS_TO_TICKS(10));
+    TEST_ASSERT_EQUAL_UINT(bothCallbacks, lifecycleCallbacks.load());
+
+    // The owner can still join the worker and destroy the singleton normally.
+    TEST_ASSERT_TRUE(station->stopOta());
+    WiFiStation::free();
+    TEST_ASSERT_FALSE(WiFiStation::isRun());
 }
 
 #endif // CONFIG_WIFICHN_OTA

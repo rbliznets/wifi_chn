@@ -6,291 +6,239 @@
     \date 24.09.2025
 */
 
+#include "sdkconfig.h"
+
+#if CONFIG_WIFICHN_OTA
 #include "COTATask.h"
 #include "CTrace.h"
 #include "esp_https_ota.h"
 #include "esp_crt_bundle.h"
-#include <cstring>
 #include "esp_pm.h"
 #include "CDateTimeSystem.h"
+#include <algorithm>
+#include <memory>
 
-#if CONFIG_WIFICHN_OTA
 static const char *TAG = "ota";
+ESP_EVENT_DEFINE_BASE(WIFI_CHN_OTA_DRAIN);
 
-COTATask::COTATask(WiFiStation *parent, const char *file) : CBaseTask(), mParent(parent), mPath(file)
+static void notifyOtaDrain(void *arg, esp_event_base_t, int32_t, void *)
 {
-    CBaseTask::init(OTATASK_NAME, OTATASK_STACKSIZE, OTATASK_PRIOR, OTATASK_LENGTH, OTATASK_CPU, OTATASK_PSRAM);
+    xTaskNotifyGive(static_cast<TaskHandle_t>(arg));
 }
 
-COTATask::~COTATask()
+COTATask::COTATask(WiFiStation *parent, const char *file, onOtaProgress *progress, onOtaImageDesc *imageDesc)
+    : mParent(parent), mPath(file), mProgressCallback(progress), mImageDescCallback(imageDesc)
 {
-    mCancel = true;
-    do
-    {
-        vTaskDelay(1);
-    } while (mTaskQueue != nullptr);
 }
 
-void COTATask::event_ota_handler(void *arg, esp_event_base_t event_base, int32_t event_id, void *event_data)
+bool COTATask::start()
 {
-    if (event_base == ESP_HTTPS_OTA_EVENT)
+    // CBaseTask::vTask unconditionally deletes its queue on exit. Do not launch it
+    // if allocation fails, and release the queue if task creation itself fails.
+    mTaskQueue = xQueueCreate(OTATASK_LENGTH, sizeof(STaskMessage));
+    if (mTaskQueue == nullptr)
+        return false;
+#if CONFIG_SPIRAM
+    const BaseType_t created = xTaskCreatePinnedToCoreWithCaps(vTask, OTATASK_NAME, OTATASK_STACKSIZE, this, OTATASK_PRIOR,
+                                                              &mTaskHandle, OTATASK_CPU, OTATASK_PSRAM ? MALLOC_CAP_SPIRAM : MALLOC_CAP_INTERNAL);
+#else
+    const BaseType_t created = xTaskCreatePinnedToCore(vTask, OTATASK_NAME, OTATASK_STACKSIZE, this, OTATASK_PRIOR,
+                                                      &mTaskHandle, OTATASK_CPU);
+#endif
+    if (created == pdPASS)
+        return true;
+    vQueueDelete(mTaskQueue);
+    mTaskQueue = nullptr;
+    return false;
+}
+
+void COTATask::event_ota_handler(void *arg, esp_event_base_t, int32_t event_id, void *event_data)
+{
+    auto *ota = static_cast<COTATask *>(arg);
+    if (ota->mProgressCallback == nullptr)
+        return;
+
+    switch (event_id)
     {
-        COTATask *ota = (COTATask *)arg;
-        switch (event_id)
+    case ESP_HTTPS_OTA_START:
+        ota->mProgressCallback(0, 1);
+        break;
+    case ESP_HTTPS_OTA_CONNECTED:
+        ota->mProgressCallback(0, 2);
+        break;
+    case ESP_HTTPS_OTA_WRITE_FLASH:
+    {
+        const int imageSize = ota->mImageSize.load();
+        // A chunked response has no Content-Length; only report terminal progress.
+        if (imageSize <= 0 || event_data == nullptr)
+            break;
+        const int written = *static_cast<const int *>(event_data);
+        const int progress = std::clamp(int64_t{written} * 100 / imageSize, int64_t{0}, int64_t{100});
+        if (ota->mProgress != progress)
         {
-        case ESP_HTTPS_OTA_START:
-            if (ota->mParent->mOtaProgressCallback != nullptr)
-                ota->mParent->mOtaProgressCallback(0, 1);
-            // ESP_LOGI(TAG, "OTA started");
-            break;
-        case ESP_HTTPS_OTA_CONNECTED:
-            if (ota->mParent->mOtaProgressCallback != nullptr)
-                ota->mParent->mOtaProgressCallback(0, 2);
-            // ESP_LOGI(TAG, "Connected to server");
-            break;
-        case ESP_HTTPS_OTA_GET_IMG_DESC:
-            // ESP_LOGW(TAG, "Reading Image Description");
-            break;
-        case ESP_HTTPS_OTA_VERIFY_CHIP_ID:
-            // ESP_LOGI(TAG, "Verifying chip id of new image: %d", *(esp_chip_id_t *)event_data);
-            break;
-        case ESP_HTTPS_OTA_VERIFY_CHIP_REVISION:
-            // ESP_LOGI(TAG, "Verifying chip revision of new image: %d", *(esp_chip_id_t *)event_data);
-            break;
-        case ESP_HTTPS_OTA_DECRYPT_CB:
-            // ESP_LOGW(TAG, "Callback to decrypt function");
-            break;
-        case ESP_HTTPS_OTA_WRITE_FLASH:
-            if (ota->mParent->mOtaProgressCallback != nullptr)
-            {
-                uint16_t prg = ((*(int *)event_data) * 100) / ota->mImageSize;
-                if (ota->mProgress != prg)
-                {
-                    ota->mProgress = prg;
-                    ota->mParent->mOtaProgressCallback(prg, 3);
-                }
-            }
-            // ESP_LOGW(TAG, "Writing to flash: %d written", *(int *)event_data);
-            break;
-        case ESP_HTTPS_OTA_UPDATE_BOOT_PARTITION:
-            // ESP_LOGW(TAG, "Boot partition updated. Next Partition: %d", *(esp_partition_subtype_t *)event_data);
-            break;
-        case ESP_HTTPS_OTA_FINISH:
-            if (ota->mParent->mOtaProgressCallback != nullptr)
-            {
-                ota->mParent->mOtaProgressCallback(100, 4);
-            }
-            // ESP_LOGI(TAG, "OTA finish");
-            break;
-        case ESP_HTTPS_OTA_ABORT:
-            if (ota->mParent->mOtaProgressCallback != nullptr)
-            {
-                ota->mParent->mOtaProgressCallback(ota->mProgress, -1);
-            }
-            // ESP_LOGW(TAG, "OTA abort");
-            break;
+            ota->mProgress = progress;
+            ota->mProgressCallback(progress, 3);
         }
+        break;
     }
+    case ESP_HTTPS_OTA_FINISH:
+        ota->mProgressCallback(100, 4);
+        break;
+    case ESP_HTTPS_OTA_ABORT:
+        ota->mProgressCallback(std::max(ota->mProgress, 0), -1);
+        break;
+    }
+}
+
+int16_t COTATask::updateImage()
+{
+    esp_http_client_config_t cfgHTTPS{};
+    cfgHTTPS.url = mPath.c_str();
+    cfgHTTPS.crt_bundle_attach = esp_crt_bundle_attach;
+    cfgHTTPS.buffer_size_tx = 2048;
+    // HTTP buffers are allocated with malloc; buffer_caps only affects the OTA upgrade buffer.
+    cfgHTTPS.buffer_size = 4096;
+    cfgHTTPS.timeout_ms = 10000;
+    esp_https_ota_config_t otaConfig{};
+    otaConfig.http_config = &cfgHTTPS;
+#if CONFIG_SPIRAM
+    otaConfig.buffer_caps = MALLOC_CAP_SPIRAM;
+#else
+    otaConfig.buffer_caps = MALLOC_CAP_DEFAULT;
+#endif
+
+    esp_https_ota_handle_t handle = nullptr;
+    esp_err_t beginErr = ESP_FAIL;
+    // Retry connection failures before any image has been written.
+    for (unsigned attempt = 1; attempt <= OTATASK_BEGIN_RETRIES && !mCancel.load(); ++attempt)
+    {
+        beginErr = esp_https_ota_begin(&otaConfig, &handle);
+        if (beginErr == ESP_OK || mCancel.load())
+            break;
+        ESP_LOGW(TAG, "esp_https_ota_begin failed: %s (attempt %u/%d)", esp_err_to_name(beginErr), attempt, OTATASK_BEGIN_RETRIES);
+        if (attempt < OTATASK_BEGIN_RETRIES)
+            vTaskDelay(pdMS_TO_TICKS(OTATASK_RETRY_DELAY_MS));
+    }
+
+    // Claim the handle before checking cancellation: it may have been requested while begin() blocked.
+    // Every later early return aborts; finish() consumes ownership even if it reports an error.
+    std::unique_ptr<void, decltype(&esp_https_ota_abort)> ota(beginErr == ESP_OK ? handle : nullptr, esp_https_ota_abort);
+    if (mCancel.load())
+        return 100;
+    if (beginErr != ESP_OK)
+        return 102;
+
+    mImageSize.store(esp_https_ota_get_image_size(handle));
+    if (mImageDescCallback != nullptr)
+    {
+        esp_app_desc_t desc;
+        if (esp_https_ota_get_img_desc(handle, &desc) != ESP_OK)
+            return mCancel.load() ? 100 : 113;
+        if (mCancel.load())
+            return 100;
+        mImageDescCallback(desc);
+    }
+
+    while (!mCancel.load())
+    {
+        WiFiStation::writeEvent(true); // Pause the radio while reading/writing the next block.
+        const esp_err_t err = mCancel.load() ? ESP_ERR_HTTPS_OTA_IN_PROGRESS : esp_https_ota_perform(handle);
+        WiFiStation::writeEvent(false);
+        if (mCancel.load())
+            return 100;
+        if (err == ESP_OK)
+            break;
+        if (err != ESP_ERR_HTTPS_OTA_IN_PROGRESS)
+            return 103;
+        vTaskDelay(pdMS_TO_TICKS(10));
+    }
+
+    if (mCancel.load())
+        return 100;
+    if (!esp_https_ota_is_complete_data_received(handle))
+        return 103;
+
+    WiFiStation::writeEvent(true);
+    const bool canceled = mCancel.load();
+    const esp_err_t finishErr = canceled ? ESP_FAIL : esp_https_ota_finish(ota.release());
+    WiFiStation::writeEvent(false);
+    if (canceled)
+        return 100;
+    return finishErr == ESP_OK ? 0 : 104;
 }
 
 void COTATask::run()
 {
-    // Временная диагностика TLS-рукопожатия при OTA.
-    // esp_log_level_set("esp-tls", ESP_LOG_DEBUG);
-    // esp_log_level_set("esp-tls-mbedtls", ESP_LOG_DEBUG);
-    // esp_log_level_set("esp_https_ota", ESP_LOG_DEBUG);
-    // esp_log_level_set("esp-x509-crt-bundle", ESP_LOG_DEBUG);
-    // esp_log_level_set("HTTP_CLIENT", ESP_LOG_DEBUG);
-    // esp_log_level_set("transport_base", ESP_LOG_DEBUG);
-    // esp_log_level_set("transport", ESP_LOG_DEBUG);
-
 #ifndef CONFIG_FREERTOS_CHECK_STACKOVERFLOW_NONE
-    UBaseType_t m1 = uxTaskGetStackHighWaterMark2(nullptr);
+    const UBaseType_t initialStack = uxTaskGetStackHighWaterMark2(nullptr);
 #endif
 #if CONFIG_PM_ENABLE
-    esp_pm_lock_handle_t mPMLock; ///< флаг запрета на понижение частоты CPU
-    esp_pm_lock_create(ESP_PM_APB_FREQ_MAX, 0, "ota", &mPMLock);
-    esp_pm_lock_acquire(mPMLock);
+    esp_pm_lock_handle_t pmLock = nullptr;
+    const bool pmLocked = esp_pm_lock_create(ESP_PM_APB_FREQ_MAX, 0, "ota", &pmLock) == ESP_OK &&
+                          esp_pm_lock_acquire(pmLock) == ESP_OK;
 #endif
 
-    // На время закачки отключаем WiFi power-save (по умолчанию WIFI_PS_MIN_MODEM):
-    // модемный сон добавляет задержку на каждый пакет (ожидание DTIM-интервала),
-    // что заметно тормозит именно передачу большого образа по HTTPS.
-    wifi_ps_type_t prevPsType = WIFI_PS_MIN_MODEM;
-    esp_wifi_get_ps(&prevPsType);
-    esp_wifi_set_ps(WIFI_PS_NONE);
+    // Disable modem sleep during the download; restore the original setting before exit.
+    wifi_ps_type_t prevPsType;
+    const bool restorePs = esp_wifi_get_ps(&prevPsType) == ESP_OK && esp_wifi_set_ps(WIFI_PS_NONE) == ESP_OK;
 
-    esp_http_client_config_t cfgHTTPS;
-    memset(&cfgHTTPS, 0, sizeof(cfgHTTPS));
-    // cfgHTTPS.addr_type = HTTP_ADDR_TYPE_INET;
-    cfgHTTPS.url = mPath.c_str();
-    // cfgHTTPS.skip_cert_common_name_check = true;
-    // cfgHTTPS.cert_pem = (char *)server_cert_pem_start;
-    cfgHTTPS.crt_bundle_attach = esp_crt_bundle_attach;
-    cfgHTTPS.buffer_size_tx = 2048;
-    // Эти буферы esp_http_client создаёт обычным malloc() (esp_http_client.c),
-    // без capability-флагов, поэтому при CONFIG_SPIRAM_USE_CAPS_ALLOC (как в этом проекте)
-    // они всегда уходят во внутреннюю RAM, а не в PSRAM. От PSRAM зависит только
-    // ota_config.buffer_caps ниже — им реально пользуется отдельный внутренний
-    // буфер esp_https_ota (ota_upgrade_buf), а не эти поля esp_http_client_config_t.
-    cfgHTTPS.buffer_size = 4096; // больше буфер — меньше циклов чтения на закачку.
-    cfgHTTPS.timeout_ms = 10000;
-    esp_https_ota_config_t ota_config = {
-        .http_config = &cfgHTTPS,
-        .http_client_init_cb = nullptr,
-#if CONFIG_ESP_HTTPS_OTA_ENABLE_PARTIAL_DOWNLOAD
-        .partial_http_download = false,
-#endif
-#if CONFIG_SPIRAM
-        .buffer_caps = MALLOC_CAP_SPIRAM,
-#else
-        .buffer_caps = MALLOC_CAP_DEFAULT,
-#endif
-        .ota_resumption = false,
-    };
-
-#ifdef CONFIG_WIFICHN_SYNC_TIME
-    if (!CDateTimeSystem::isSync() && mParent->mStartSyncTime)
+#if CONFIG_WIFICHN_SYNC_TIME
+    if (!CDateTimeSystem::isSync() && mParent->mStartSyncTime.load())
     {
-        // Проверка TLS-сертификата сервера требует верного системного времени,
-        // поэтому ждём завершения NTP-синхронизации по WiFi (WiFiStation::mStartSyncTime),
-        // запущенной при подключении, прежде чем начинать HTTPS OTA.
-        // ESP_LOGI(TAG, "Waiting for time sync before HTTPS OTA");
-        uint16_t cnt = 5;
-        while (mParent->mStartSyncTime && !mCancel)
+        // TLS certificate validation needs a synchronized clock.
+        unsigned cnt = 0;
+        while (mParent->mStartSyncTime.load() && !mCancel.load())
         {
-            if(cnt == 5)
-            {
-                if (mParent->mOtaProgressCallback != nullptr)
-                    mParent->mOtaProgressCallback(0, 10);
-                cnt = 0;
-            }
+            if (cnt++ % 5 == 0 && mProgressCallback != nullptr)
+                mProgressCallback(0, 10);
             vTaskDelay(pdMS_TO_TICKS(200));
-            cnt++;
         }
     }
-#endif 
-
-    int16_t res = 0;
-    if (mCancel)
-        res = 100;
-    else
-        while (true)
-        {
-            if (ESP_OK != esp_event_handler_register(ESP_HTTPS_OTA_EVENT, ESP_EVENT_ANY_ID, &event_ota_handler, this))
-            {
-                res = 101;
-                break;
-            }
-
-            esp_https_ota_handle_t https_ota_handle;
-            esp_err_t begin_err;
-            // Обрыв связи на этом этапе (до записи во флеш) не фатален - это ещё не начало
-            // закачки, а лишь установка HTTPS-соединения. Точки доступа вроде мобильных
-            // хотспотов иногда на несколько минут теряют исходящую связность, поэтому
-            // повторяем попытку вместо немедленного отказа.
-				// ESP_LOGW(TAG,"(12)free mem %d(%d)",esp_get_free_internal_heap_size(),heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL));
-            for (uint8_t attempt = 0; attempt < OTATASK_BEGIN_RETRIES; attempt++)
-            {
-                begin_err = esp_https_ota_begin(&ota_config, &https_ota_handle);
-                if (ESP_OK == begin_err || mCancel)
-                    break;
-                ESP_LOGW(TAG, "esp_https_ota_begin failed: %s (attempt %d/%d)", esp_err_to_name(begin_err), attempt + 1, OTATASK_BEGIN_RETRIES);
-                vTaskDelay(pdMS_TO_TICKS(OTATASK_RETRY_DELAY_MS));
-            }
-            if (mCancel)
-            {
-                res = 100;
-                break;
-            }
-            if (ESP_OK != begin_err)
-            {
-                ESP_LOGE(TAG, "esp_https_ota_begin failed after %d attempts: %s", OTATASK_BEGIN_RETRIES, esp_err_to_name(begin_err));
-                res = 102;
-                break;
-            }
-
-				// ESP_LOGW(TAG,"(13)free mem %d(%d)",esp_get_free_internal_heap_size(),heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL));
-            mImageSize = esp_https_ota_get_image_size(https_ota_handle);
-            if (mImageSize < 0)
-            {
-                res = 112;
-                break;
-            }
-
-            if (mParent->mOtaImageDesc != nullptr)
-            {
-                esp_app_desc_t desc;
-                if (ESP_OK != esp_https_ota_get_img_desc(https_ota_handle, &desc))
-                {
-                    res = 113;
-                    break;
-                }
-                mParent->mOtaImageDesc(desc);
-                // ESP_LOGI(TAG, "%s,%s,%s,%s",desc.project_name,desc.version,desc.date,desc.time);
-            }
-
-            while (true)
-            {
-                if (mCancel)
-                {
-                    res = 100;
-                    esp_https_ota_abort(https_ota_handle);
-                    break;
-                }
-
-                WiFiStation::writeEvent(true); // приостановить радио на время чтения/записи очередного блока
-                esp_err_t err = esp_https_ota_perform(https_ota_handle);
-                WiFiStation::writeEvent(false);
-                vTaskDelay(pdMS_TO_TICKS(10));
-                if (ESP_OK == err)
-                    break;
-                if (err != ESP_ERR_HTTPS_OTA_IN_PROGRESS)
-                {
-                    res = 103;
-                    esp_https_ota_abort(https_ota_handle);
-                    break;
-                }
-            }
-            if (res != 0)
-                break;
-
-            if (mCancel)
-            {
-                res = 100;
-                esp_https_ota_abort(https_ota_handle);
-                break;
-            }
-
-            WiFiStation::writeEvent(true); // приостановить радио на время завершающей записи (esp_ota_end/set_boot_partition)
-            esp_err_t finish_err = esp_https_ota_finish(https_ota_handle);
-            WiFiStation::writeEvent(false);
-            if (ESP_OK != finish_err)
-            {
-                res = 104;
-            }
-
-            break;
-        }
-    if (mParent->mOtaProgressCallback != nullptr)
-    {
-        mParent->mOtaProgressCallback(100, res);
-    }
-
-    esp_wifi_set_ps(prevPsType);
-
-#if CONFIG_PM_ENABLE
-    esp_pm_lock_release(mPMLock);
-    esp_pm_lock_delete(mPMLock);
 #endif
 
-#ifndef CONFIG_FREERTOS_CHECK_STACKOVERFLOW_NONE
-    UBaseType_t m2 = uxTaskGetStackHighWaterMark2(nullptr);
-    if (m2 != m1)
+    int16_t result = 100;
+    if (!mCancel.load())
     {
-        m1 = m2;
-        TDEC("free ota stack", m2);
+        result = 101;
+        esp_event_handler_instance_t drain = nullptr;
+        esp_event_handler_instance_t events = nullptr;
+        if (esp_event_handler_instance_register(WIFI_CHN_OTA_DRAIN, 0, notifyOtaDrain, xTaskGetCurrentTaskHandle(), &drain) == ESP_OK)
+        {
+            if (esp_event_handler_instance_register(ESP_HTTPS_OTA_EVENT, ESP_EVENT_ANY_ID, event_ota_handler, this, &events) == ESP_OK)
+            {
+                result = updateImage();
+                // SDK OTA events are queued. Drain through a FIFO marker after the last SDK call so
+                // terminal notifications are delivered and remaining events cannot reach the next OTA.
+                const auto err = esp_event_post(WIFI_CHN_OTA_DRAIN, 0, nullptr, 0, portMAX_DELAY);
+                if (err == ESP_OK)
+                    ulTaskNotifyTake(pdTRUE, portMAX_DELAY);
+                else
+                    ESP_LOGW(TAG, "could not drain OTA events: %s", esp_err_to_name(err));
+
+                // ESP-IDF 6.1.1 takes the dispatch mutex on instance unregister from another task:
+                // on return no active or future callback can still use this registration.
+                ESP_ERROR_CHECK(esp_event_handler_instance_unregister(ESP_HTTPS_OTA_EVENT, ESP_EVENT_ANY_ID, events));
+            }
+            ESP_ERROR_CHECK(esp_event_handler_instance_unregister(WIFI_CHN_OTA_DRAIN, 0, drain));
+        }
     }
+
+    if (restorePs)
+        esp_wifi_set_ps(prevPsType);
+#if CONFIG_PM_ENABLE
+    if (pmLocked)
+        esp_pm_lock_release(pmLock);
+    if (pmLock != nullptr)
+        esp_pm_lock_delete(pmLock);
+#endif
+
+    if (mProgressCallback != nullptr)
+        mProgressCallback(100, result);
+
+#ifndef CONFIG_FREERTOS_CHECK_STACKOVERFLOW_NONE
+    const UBaseType_t freeStack = uxTaskGetStackHighWaterMark2(nullptr);
+    if (freeStack != initialStack)
+        TDEC("free ota stack", freeStack);
 #endif
 }
 #endif

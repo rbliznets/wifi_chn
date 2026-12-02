@@ -17,10 +17,14 @@
 #include "CJsonType.h"
 #include <filesystem>
 
+#if CONFIG_WIFICHN_SYNC_TIME
+#include <atomic>
+#endif
 #ifdef CONFIG_WIFICHN_OTA
 #include "esp_app_desc.h"
 #include "CWriteEvent.h"
 #include <list>
+#include <mutex>
 #endif
 
 
@@ -49,10 +53,13 @@ class WiFiStation
 	friend class COTATask;
 #endif
 
+	// Destruction is only via free(), after synchronous stop succeeds.
+	~WiFiStation() = default;
+
 protected:
 	static WiFiStation *theSingleInstance; ///< Указатель на единственный экземпляр
 #if (CONFIG_WIFICHN_SYNC_TIME == 1)
-	bool mStartSyncTime = false; ///< Флаг запуска синхронизации времени
+	std::atomic<bool> mStartSyncTime{false}; ///< Флаг запуска синхронизации времени
 
 	/// Callback функция для синхронизации времени.
 	/*
@@ -80,9 +87,9 @@ protected:
 
 #ifdef CONFIG_WIFICHN_OTA
 	COTATask* mOTA = nullptr;
-
-	onOtaProgress *mOtaProgressCallback = nullptr;
-	onOtaImageDesc *mOtaImageDesc = nullptr;
+	std::mutex mOtaMutex;
+	bool mOtaStopping = false; // Prevent registration/replacement during stop or WiFi teardown.
+	bool stopOtaTask(bool stoppingStation);
 
 	/// Очередь обработчиков события записи HTTPS OTA во flash (используется для приостановки радио на время закачки)
 	static std::list<onWriteEvent *> mWriteQueue;
@@ -93,8 +100,6 @@ protected:
 
 	/// Конструктор.
 	WiFiStation();
-	/// Деструктор.
-	~WiFiStation();
 
 public:
 	/// Единственный экземпляр класса.
@@ -107,15 +112,10 @@ public:
 			theSingleInstance = new WiFiStation();
 		return theSingleInstance;
 	};
-	/// Освобождение ресурсов.
-	static void free()
-	{
-		if (theSingleInstance != nullptr)
-		{
-			delete theSingleInstance;
-			theSingleInstance = nullptr;
-		}
-	};
+	/// Stop and destroy the singleton from its owner task (serialize start/stop/free).
+	/// With OTA enabled, calls from OTA or the default event task only request cancellation;
+	/// the owner must call free() again after returning from the callback.
+	static void free();
 
 	/// Подключение к WiFi.
 	/*
@@ -136,6 +136,8 @@ public:
 	/*
 	* \return true - если отключение успешно, false - если не удалось отключиться.
 	*/
+	// With OTA enabled, a call from the OTA/default event task cancels OTA but
+	// returns false without tearing down WiFi. The owner must retry outside the callback.
 	bool stop();
 	
 	inline bool isConnecting(){return mConnecting;};
@@ -150,6 +152,8 @@ public:
 
 #ifdef CONFIG_WIFICHN_OTA
 	bool startOta(onOtaProgress *otaProgressCallback, const char* file, onOtaImageDesc* otaImageDesc=nullptr);
+	// Synchronous on the owner task. In the OTA/default event task, cancellation is
+	// requested but false is returned; the owner must join via stopOta(), stop() or free().
 	bool stopOta();
 
 	/// @brief Добавить обработчик события записи HTTPS OTA (вызывается при начале/конце записи очередного блока во flash)

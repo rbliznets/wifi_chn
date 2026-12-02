@@ -14,6 +14,7 @@
 #include "CDateTimeSystem.h"
 #ifdef CONFIG_WIFICHN_OTA
 #include "tasks/COTATask.h"
+#include <new>
 #endif
 
 static const char *TAG = "wifi";
@@ -194,9 +195,17 @@ WiFiStation::WiFiStation()
     m_wifi_config.sta.threshold.authmode = WIFI_AUTH_WPA2_PSK;
 }
 
-WiFiStation::~WiFiStation()
+void WiFiStation::free()
 {
-    stop();
+    if (theSingleInstance == nullptr)
+        return;
+    if (!theSingleInstance->stop())
+    {
+        ESP_LOGW(TAG, "WiFi teardown deferred: call free() from the owner task");
+        return;
+    }
+    delete theSingleInstance;
+    theSingleInstance = nullptr;
 }
 
 void WiFiStation::event_handler(void *arg, esp_event_base_t event_base, int32_t event_id, void *event_data)
@@ -288,29 +297,62 @@ void WiFiStation::removeWriteEvent(onWriteEvent *event)
 
 bool WiFiStation::startOta(onOtaProgress *otaProgressCallback, const char *file, onOtaImageDesc *otaImageDesc)
 {
-    if (mOTA == nullptr)
+    std::lock_guard lock(mOtaMutex);
+    if (mOTA != nullptr || mOtaStopping || file == nullptr)
+        return false;
+
+    auto *ota = new (std::nothrow) COTATask(this, file, otaProgressCallback, otaImageDesc);
+    if (ota == nullptr || !ota->start())
     {
-        mOtaProgressCallback = otaProgressCallback;
-        mOtaImageDesc = otaImageDesc;
-        mOTA = new COTATask(this, file);
-        return true;
+        delete ota;
+        return false;
     }
-    return false;
+    mOTA = ota;
+    return true;
+}
+
+bool WiFiStation::stopOtaTask(bool stoppingStation)
+{
+    std::unique_lock lock(mOtaMutex);
+    auto *ota = mOTA;
+    if (ota != nullptr)
+        ota->cancel();
+
+    if (mOtaStopping || (ota != nullptr && ota->getTask() == xTaskGetCurrentTaskHandle()))
+        return false;
+
+    // ESP-IDF names the default event task "sys_evt" (no public task-handle API).
+    // It must keep dispatching while OTA posts/drains events. WiFi stop also waits
+    // for disconnect on that loop and deletes the loop, so never stop it in-place.
+    if ((ota != nullptr || stoppingStation) && std::strcmp(pcTaskGetName(nullptr), "sys_evt") == 0)
+        return false;
+
+    if (ota == nullptr && !stoppingStation)
+    {
+        if (mConnecting)
+            mSrcIP = 1; // Preserve the original no-OTA stopOta() behavior.
+        return false;
+    }
+
+    mOtaStopping = true;
+    if (ota != nullptr)
+    {
+        // Callbacks may re-enter stop/free. Let them observe mOtaStopping and
+        // return without joining; holding this mutex during wait would deadlock.
+        lock.unlock();
+        ota->waitForExit();
+        lock.lock();
+        mOTA = nullptr;
+        delete ota;
+    }
+    if (!stoppingStation)
+        mOtaStopping = false;
+    return true;
 }
 
 bool WiFiStation::stopOta()
 {
-    if (mOTA != nullptr)
-    {
-        delete mOTA;
-        mOTA = nullptr;
-        return true;
-    }
-    else if (mConnecting)
-    {
-        mSrcIP = 1;
-    }
-    return false;
+    return stopOtaTask(false);
 }
 #endif
 
@@ -399,6 +441,10 @@ bool WiFiStation::startScan(onWiFiScan *scanCallback)
 
 bool WiFiStation::stop()
 {
+#ifdef CONFIG_WIFICHN_OTA
+    if (!stopOtaTask(true))
+        return false;
+#endif
     if (mConnecting)
     {
         mConnecting = false;
@@ -452,7 +498,11 @@ bool WiFiStation::stop()
         // default event loop не удаляем (см. комментарий выше)
     }
     esp_event_loop_delete_default();
-      // dbg_canary_release(); // ВРЕМЕННАЯ ОТЛАДКА: вернуть память до пересоздания аудио
+    // dbg_canary_release(); // ВРЕМЕННАЯ ОТЛАДКА: вернуть память до пересоздания аудио
+#ifdef CONFIG_WIFICHN_OTA
+    std::lock_guard lock(mOtaMutex);
+    mOtaStopping = false;
+#endif
     return true;
 }
 
