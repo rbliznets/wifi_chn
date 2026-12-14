@@ -16,10 +16,8 @@
 #include <fstream>
 #include "CJsonType.h"
 #include <filesystem>
-
-#if CONFIG_WIFICHN_SYNC_TIME
 #include <atomic>
-#endif
+
 #ifdef CONFIG_WIFICHN_OTA
 #include "esp_app_desc.h"
 #include "CWriteEvent.h"
@@ -81,9 +79,9 @@ protected:
 	onWiFiScan* mWiFiScanCallback = nullptr;
 	esp_netif_t *m_net_if;					   ///< esp_netif_object server
 
-	uint32_t mSrcIP = 0;					///< IP адрес устройства.
+	std::atomic<uint32_t> mSrcIP{0};		///< IP адрес устройства.
 	bool mConnecting = false;				///< Флаг подключения.
-	bool mStopping = false;					///< Флаг остановки — блокирует event_handler от вызова esp_wifi_connect().
+	std::atomic<bool> mStopping{false};		///< Флаг остановки — блокирует event_handler от вызова esp_wifi_connect().
 
 #ifdef CONFIG_WIFICHN_OTA
 	COTATask* mOTA = nullptr;

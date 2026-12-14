@@ -22,7 +22,11 @@
 #define countof(x) (sizeof(x) / sizeof(x[0]))
 
 #ifdef CONFIG_ESP_TASK_WDT
-#define TASK_MAX_BLOCK_TIME pdMS_TO_TICKS((CONFIG_ESP_TASK_WDT_TIMEOUT_S - 1) * 1000 + 500)
+#if CONFIG_ESP_TASK_WDT_TIMEOUT_S >= 3
+#define TASK_MAX_BLOCK_TIME pdMS_TO_TICKS((CONFIG_ESP_TASK_WDT_TIMEOUT_S * 1000) / 3)
+#else
+#define TASK_MAX_BLOCK_TIME pdMS_TO_TICKS(500)
+#endif
 #else
 #define TASK_MAX_BLOCK_TIME portMAX_DELAY
 #endif
@@ -39,3 +43,4 @@
 
 #define OTATASK_BEGIN_RETRIES (1)			   ///< Число попыток esp_https_ota_begin() при обрыве связи.
 #define OTATASK_RETRY_DELAY_MS (1000)		   ///< Пауза между попытками esp_https_ota_begin().
+#define OTATASK_NTP_TIMEOUT_MS (900000)		   ///< Предельное время ожидания синхронизации времени по NTP (15 мин).

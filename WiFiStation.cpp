@@ -45,7 +45,7 @@ void WiFiStation::event_handler(void *arg, esp_event_base_t event_base, int32_t 
     if (event_base == WIFI_EVENT && event_id == WIFI_EVENT_STA_START)
     {
         // Не вызываем esp_wifi_connect(), если идёт остановка
-        if (!WiFiStation::Instance()->mStopping)
+        if (!WiFiStation::Instance()->mStopping.load())
             esp_wifi_connect();
     }
     else if (event_base == WIFI_EVENT && event_id == WIFI_EVENT_SCAN_DONE)
@@ -73,13 +73,12 @@ void WiFiStation::event_handler(void *arg, esp_event_base_t event_base, int32_t 
     }
     else if (event_base == WIFI_EVENT && event_id == WIFI_EVENT_STA_DISCONNECTED)
     {
-        if (WiFiStation::Instance()->mSrcIP != 0)
+        if (WiFiStation::Instance()->mSrcIP.exchange(0) != 0)
         {
-            WiFiStation::Instance()->mSrcIP = 0;
             if (WiFiStation::Instance()->mConnectCallback != nullptr)
                 WiFiStation::Instance()->mConnectCallback(nullptr);
         }
-        else if (WiFiStation::Instance()->mConnecting && !WiFiStation::Instance()->mStopping)
+        else if (WiFiStation::Instance()->mConnecting && !WiFiStation::Instance()->mStopping.load())
         {
             esp_wifi_connect();
             if (WiFiStation::Instance()->mEventCallback != nullptr)
@@ -92,7 +91,7 @@ void WiFiStation::event_handler(void *arg, esp_event_base_t event_base, int32_t 
     {
         ip_event_got_ip_t *event = (ip_event_got_ip_t *)event_data;
         // ESP_LOGI(TAG, "got ip:" IPSTR, IP2STR(&event->ip_info.ip));
-        WiFiStation::Instance()->mSrcIP = event->ip_info.ip.addr;
+        WiFiStation::Instance()->mSrcIP.store(event->ip_info.ip.addr);
 #if (CONFIG_WIFICHN_SYNC_TIME == 1)
 #if (CONFIG_LWIP_DHCP_GET_NTP_SRV == 1)
         esp_netif_sntp_start();
@@ -164,8 +163,6 @@ bool WiFiStation::stopOtaTask(bool stoppingStation)
 
     if (ota == nullptr && !stoppingStation)
     {
-        if (mConnecting)
-            mSrcIP = 1; // Preserve the original no-OTA stopOta() behavior.
         return false;
     }
 
@@ -175,6 +172,12 @@ bool WiFiStation::stopOtaTask(bool stoppingStation)
         // Callbacks may re-enter stop/free. Let them observe mOtaStopping and
         // return without joining; holding this mutex during wait would deadlock.
         lock.unlock();
+        if (stoppingStation && mConnecting)
+        {
+            // Tear down the WiFi link immediately so blocked TLS/HTTP socket calls unblock promptly.
+            mStopping.store(true);
+            esp_wifi_disconnect();
+        }
         ota->waitForExit();
         lock.lock();
         mOTA = nullptr;
@@ -282,12 +285,12 @@ bool WiFiStation::stop()
     if (mConnecting)
     {
         mConnecting = false;
-        mStopping = true; // Блокируем event_handler от вызова esp_wifi_connect()
+        mStopping.store(true); // Блокируем event_handler от вызова esp_wifi_connect()
 
         // Принудительно разрываем соединение, чтобы остановить внутренний retry ESP-IDF.
         // Повторный esp_wifi_connect() из event_handler уже заблокирован флагом mStopping,
         // поэтому обработчики можно не отключать заранее — иначе некому будет сбросить mSrcIP
-        // по событию WIFI_EVENT_STA_DISCONNECTED и цикл ожидания ниже зависнет навсегда.
+        // по событию WIFI_EVENT_STA_DISCONNECTED.
         esp_wifi_disconnect();
 
         // Сбрасываем внутреннее состояние reconnect в ESP-IDF
@@ -296,8 +299,9 @@ bool WiFiStation::stop()
         // Безопасно останавливаем WiFi
         esp_wifi_stop();
 
-        while (mSrcIP != 0)
-            vTaskDelay(1);
+        for (int waited = 0; (mSrcIP.load() != 0) && (waited < 5000); waited += 10)
+            vTaskDelay(pdMS_TO_TICKS(10));
+        mSrcIP.store(0);
 
         // Отключаем обработчики после того, как соединение гарантированно разорвано
         esp_event_handler_unregister(WIFI_EVENT, ESP_EVENT_ANY_ID, &event_handler);
@@ -313,16 +317,15 @@ bool WiFiStation::stop()
         // повторный WiFiStation::start() в той же сессии получит от
         // esp_netif_sntp_init() ESP_ERR_INVALID_STATE (см. esp_netif_sntp.c) - ошибку,
         // которая нигде не проверяется, поэтому новая синхронизация молча не запустится.
-        if (mStartSyncTime)
+        if (mStartSyncTime.exchange(false))
         {
             esp_netif_sntp_deinit();
-            mStartSyncTime = false;
         }
 #endif
         esp_wifi_deinit();
         esp_netif_destroy_default_wifi(m_net_if);
 
-        mStopping = false;
+        mStopping.store(false);
     }
     else
     {
@@ -387,8 +390,8 @@ void WiFiStation::time_sync_notification_cb(struct timeval *tv)
     ESP_LOGI(TAG, "Notification of a time synchronization event");
     if (!CDateTimeSystem::isSync())
         CDateTimeSystem::saveDateTime();
-    esp_netif_sntp_deinit();
-    WiFiStation::Instance()->mStartSyncTime = false;
+    if ((theSingleInstance != nullptr) && theSingleInstance->mStartSyncTime.exchange(false))
+        esp_netif_sntp_deinit();
 }
 
 void WiFiStation::syncTime()

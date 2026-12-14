@@ -139,18 +139,26 @@ int16_t COTATask::updateImage()
         mImageDescCallback(desc);
     }
 
+    // Pause the radio once for the entire image download/flash-write phase instead of
+    // tearing down and recreating CRetroProfile on every 4 KB chunk (~720 times).
+    struct RadioPauseGuard
+    {
+        RadioPauseGuard() { WiFiStation::writeEvent(true); }
+        ~RadioPauseGuard() { WiFiStation::writeEvent(false); }
+        RadioPauseGuard(const RadioPauseGuard &) = delete;
+        RadioPauseGuard &operator=(const RadioPauseGuard &) = delete;
+    } radioPause;
+
     while (!mCancel.load())
     {
-        WiFiStation::writeEvent(true); // Pause the radio while reading/writing the next block.
         const esp_err_t err = mCancel.load() ? ESP_ERR_HTTPS_OTA_IN_PROGRESS : esp_https_ota_perform(handle);
-        WiFiStation::writeEvent(false);
         if (mCancel.load())
             return 100;
         if (err == ESP_OK)
             break;
         if (err != ESP_ERR_HTTPS_OTA_IN_PROGRESS)
             return 103;
-        vTaskDelay(pdMS_TO_TICKS(10));
+        vTaskDelay(1);
     }
 
     if (mCancel.load())
@@ -158,10 +166,8 @@ int16_t COTATask::updateImage()
     if (!esp_https_ota_is_complete_data_received(handle))
         return 103;
 
-    WiFiStation::writeEvent(true);
     const bool canceled = mCancel.load();
     const esp_err_t finishErr = canceled ? ESP_FAIL : esp_https_ota_finish(ota.release());
-    WiFiStation::writeEvent(false);
     if (canceled)
         return 100;
     return finishErr == ESP_OK ? 0 : 104;
@@ -187,8 +193,14 @@ void COTATask::run()
     {
         // TLS certificate validation needs a synchronized clock.
         unsigned cnt = 0;
+        constexpr unsigned maxTicks = OTATASK_NTP_TIMEOUT_MS / 200;
         while (mParent->mStartSyncTime.load() && !mCancel.load())
         {
+            if (cnt >= maxTicks)
+            {
+                ESP_LOGW(TAG, "NTP sync timed out after %u ms, continuing with current clock", (unsigned)OTATASK_NTP_TIMEOUT_MS);
+                break;
+            }
             if (cnt++ % 5 == 0 && mProgressCallback != nullptr)
                 mProgressCallback(0, 10);
             vTaskDelay(pdMS_TO_TICKS(200));
