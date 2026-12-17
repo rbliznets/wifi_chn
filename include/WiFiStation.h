@@ -13,6 +13,7 @@
 #include "esp_wifi.h"
 #include <cstring>
 
+#include "freertos/FreeRTOS.h"
 #include <fstream>
 #include "CJsonType.h"
 #include <filesystem>
@@ -129,6 +130,19 @@ public:
 	bool start(onWiFiConnect *connectCallback, onWiFiEvent* eventCallback = nullptr, const char* ssid = nullptr, const char* password = nullptr);
 
 	bool startScan(onWiFiScan *scanCallback);
+
+	/// Ядро задачи WiFi-драйвера (wifi_task_core_id) для следующей инициализации WiFi.
+	/*
+	* Значение уходит в esp_wifi_init() внутри start()/startScan(), поэтому задавать его нужно
+	* до первого обращения к WiFi. Пока WiFi работает, ядро задачи не меняется; после
+	* esp_wifi_deinit() (stop()) значение можно задать заново для следующей сессии.
+	* \param[in] core - номер ядра (0 или 1); значения вне portNUM_PROCESSORS игнорируются.
+	*/
+	void setWifiTaskCore(int core)
+	{
+		if ((core >= 0) && (core < portNUM_PROCESSORS))
+			cfg.wifi_task_core_id = core;
+	}
 
 	/// Отключение от WiFi.
 	/*
