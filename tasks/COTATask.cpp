@@ -11,6 +11,7 @@
 #if CONFIG_WIFICHN_OTA
 #include "COTATask.h"
 #include "CTrace.h"
+#include "COTASystem.h"
 #include "esp_https_ota.h"
 #include "esp_http_client.h"
 #include "esp_ota_ops.h"
@@ -428,6 +429,10 @@ int16_t COTATask::updateImage()
                 RadioPauseGuard radioPause;
                 if (!otaActive)
                 {
+                    // An unfinished local ("ota" JSON) transfer keeps the SDK handle for the
+                    // passive slot, so esp_ota_begin would answer ESP_ERR_OTA_ALREADY_IN_PROGRESS
+                    // until reboot. A newly started HTTPS OTA replaces that session.
+                    COTASystem::abort();
                     writeErr = esp_ota_begin(partition, OTA_WITH_SEQUENTIAL_WRITES, &otaHandle);
                     if (writeErr == ESP_OK)
                         otaActive = true;
