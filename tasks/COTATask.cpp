@@ -12,6 +12,7 @@
 #include "COTATask.h"
 #include "CTrace.h"
 #include "COTASystem.h"
+#include "CInflateStream.h"
 #include "esp_https_ota.h"
 #include "esp_http_client.h"
 #include "esp_ota_ops.h"
@@ -23,6 +24,7 @@
 #include <algorithm>
 #include <climits>
 #include <cstdint>
+#include <cstring>
 #include <memory>
 
 static const char *TAG = "ota";
@@ -327,23 +329,19 @@ int16_t COTATask::updateImage()
 
     const int64_t contentLen = esp_http_client_get_content_length(http.get());
     mImageSize.store((contentLen > 0 && contentLen <= INT_MAX) ? static_cast<int>(contentLen) : -1);
-    if (contentLen > 0 && static_cast<uint64_t>(contentLen) > partition->size)
-    {
-        ESP_LOGE(TAG, "Image size %" PRId64 " exceeds partition size %" PRIu32, contentLen, partition->size);
-        return abortWith(103);
-    }
 
-    // Read and verify the image header while the radio stays active.
-    size_t chunkLen = 0;
+    // Peek the first 2 bytes to detect raw ESP32 image (0xE9) vs gzip (0x1F 0x8B) or zlib (0x78 xx).
+    uint8_t head[2] = {};
+    size_t headLen = 0;
     unsigned timeouts = 0;
-    while (chunkLen < kImageHeaderSize && !mCancel.load())
+    while (headLen < sizeof(head) && !mCancel.load())
     {
         const int r = esp_http_client_read(http.get(),
-                                           reinterpret_cast<char *>(writeBuf.get() + chunkLen),
-                                           static_cast<int>(kImageHeaderSize - chunkLen));
+                                           reinterpret_cast<char *>(head + headLen),
+                                           static_cast<int>(sizeof(head) - headLen));
         if (r > 0)
         {
-            chunkLen += static_cast<size_t>(r);
+            headLen += static_cast<size_t>(r);
             timeouts = 0;
             continue;
         }
@@ -358,45 +356,240 @@ int16_t COTATask::updateImage()
     if (mCancel.load())
         return 100;
 
-    const auto *imgHdr = reinterpret_cast<const esp_image_header_t *>(writeBuf.get());
-    const auto *appDesc = reinterpret_cast<const esp_app_desc_t *>(
-        writeBuf.get() + sizeof(esp_image_header_t) + sizeof(esp_image_segment_header_t));
-    if (appDesc->magic_word != ESP_APP_DESC_MAGIC_WORD)
+    const bool compressed = CInflateStream::isCompressedHeader(head[0], head[1]);
+    if (!compressed && contentLen > 0 && static_cast<uint64_t>(contentLen) > partition->size)
     {
-        ESP_LOGE(TAG, "Incorrect app descriptor magic");
-        return abortWith(113);
-    }
-#if CONFIG_ESP_HTTPS_OTA_VERIFY_SPI_MODE
-    const esp_app_desc_t *verifyDesc = appDesc;
-#else
-    const esp_app_desc_t *verifyDesc = nullptr;
-#endif
-    if (esp_ota_check_image_validity(ESP_PARTITION_TYPE_APP, imgHdr, verifyDesc) != ESP_OK)
+        ESP_LOGE(TAG, "Image size %" PRId64 " exceeds partition size %" PRIu32, contentLen, partition->size);
         return abortWith(103);
-
-    if (mImageDescCallback != nullptr)
-    {
-        esp_app_desc_t desc = *appDesc;
-        mImageDescCallback(desc);
     }
 
-    // Download each chunk over HTTPS with the radio active, and pause the radio only
-    // for the flash write so OTA progress events and over-the-air commands keep working.
-    int totalWritten = 0;
-    bool eof = false;
-    while (!mCancel.load())
+    auto verifyImageHeader = [this](const uint8_t *hdrBuf, int16_t &errCode) -> bool
     {
-        timeouts = 0;
-        while (chunkLen < bufSize && !mCancel.load())
+        const auto *imgHdr = reinterpret_cast<const esp_image_header_t *>(hdrBuf);
+        const auto *appDesc = reinterpret_cast<const esp_app_desc_t *>(
+            hdrBuf + sizeof(esp_image_header_t) + sizeof(esp_image_segment_header_t));
+        if (appDesc->magic_word != ESP_APP_DESC_MAGIC_WORD)
         {
-            const size_t toRead = std::min(kHttpReadSlice, bufSize - chunkLen);
+            ESP_LOGE(TAG, "Incorrect app descriptor magic");
+            errCode = 113;
+            return false;
+        }
+#if CONFIG_ESP_HTTPS_OTA_VERIFY_SPI_MODE
+        const esp_app_desc_t *verifyDesc = appDesc;
+#else
+        const esp_app_desc_t *verifyDesc = nullptr;
+#endif
+        if (esp_ota_check_image_validity(ESP_PARTITION_TYPE_APP, imgHdr, verifyDesc) != ESP_OK)
+        {
+            errCode = 103;
+            return false;
+        }
+        if (mImageDescCallback != nullptr)
+        {
+            esp_app_desc_t desc = *appDesc;
+            mImageDescCallback(desc);
+        }
+        return true;
+    };
+
+    size_t chunkLen = 0;
+    uint64_t totalWritten = 0;
+    int totalDownloaded = static_cast<int>(headLen);
+
+    auto flushWriteBuf = [&]() -> bool
+    {
+        if (chunkLen == 0)
+            return true;
+        if (totalWritten + chunkLen > partition->size)
+        {
+            ESP_LOGE(TAG, "Unpacked image exceeds partition size %" PRIu32, partition->size);
+            return false;
+        }
+        esp_err_t writeErr = ESP_OK;
+        {
+            RadioPauseGuard radioPause;
+            if (!otaActive)
+            {
+                // An unfinished local ("ota" JSON) transfer keeps the SDK handle for the
+                // passive slot, so esp_ota_begin would answer ESP_ERR_OTA_ALREADY_IN_PROGRESS
+                // until reboot. A newly started HTTPS OTA replaces that session.
+                COTASystem::abort();
+                writeErr = esp_ota_begin(partition, OTA_WITH_SEQUENTIAL_WRITES, &otaHandle);
+                if (writeErr == ESP_OK)
+                    otaActive = true;
+            }
+            if (writeErr == ESP_OK)
+                writeErr = esp_ota_write(otaHandle, writeBuf.get(), chunkLen);
+        }
+        if (writeErr != ESP_OK)
+        {
+            ESP_LOGE(TAG, "OTA flash write failed: %s", esp_err_to_name(writeErr));
+            return false;
+        }
+        totalWritten += chunkLen;
+        chunkLen = 0;
+        // Progress against HTTP Content-Length must use downloaded bytes when compressed.
+        const int progressBytes = compressed
+                                      ? totalDownloaded
+                                      : static_cast<int>(std::min<uint64_t>(totalWritten, INT_MAX));
+        postOtaEvent(ESP_HTTPS_OTA_WRITE_FLASH, &progressBytes, sizeof(progressBytes));
+        vTaskDelay(1);
+        return true;
+    };
+
+    if (!compressed)
+    {
+        std::memcpy(writeBuf.get(), head, headLen);
+        chunkLen = headLen;
+        // Read and verify the image header while the radio stays active.
+        timeouts = 0;
+        while (chunkLen < kImageHeaderSize && !mCancel.load())
+        {
             const int r = esp_http_client_read(http.get(),
                                                reinterpret_cast<char *>(writeBuf.get() + chunkLen),
-                                               static_cast<int>(toRead));
+                                               static_cast<int>(kImageHeaderSize - chunkLen));
             if (r > 0)
             {
                 chunkLen += static_cast<size_t>(r);
                 timeouts = 0;
+                continue;
+            }
+            if (r == -ESP_ERR_HTTP_EAGAIN)
+            {
+                if (++timeouts >= kMaxReadTimeouts)
+                    return abortWith(113);
+                continue;
+            }
+            return abortWith(113);
+        }
+        if (mCancel.load())
+            return 100;
+
+        int16_t hdrErr = 103;
+        if (!verifyImageHeader(writeBuf.get(), hdrErr))
+            return abortWith(hdrErr);
+
+        // Download each chunk over HTTPS with the radio active, and pause the radio only
+        // for the flash write so OTA progress events and over-the-air commands keep working.
+        bool eof = false;
+        while (!mCancel.load())
+        {
+            timeouts = 0;
+            while (chunkLen < bufSize && !mCancel.load())
+            {
+                const size_t toRead = std::min(kHttpReadSlice, bufSize - chunkLen);
+                const int r = esp_http_client_read(http.get(),
+                                                   reinterpret_cast<char *>(writeBuf.get() + chunkLen),
+                                                   static_cast<int>(toRead));
+                if (r > 0)
+                {
+                    chunkLen += static_cast<size_t>(r);
+                    timeouts = 0;
+                    continue;
+                }
+                if (r == -ESP_ERR_HTTP_EAGAIN)
+                {
+                    if (++timeouts >= kMaxReadTimeouts)
+                        return abortWith(103);
+                    continue;
+                }
+                if (r == 0)
+                {
+                    if (esp_http_client_is_complete_data_received(http.get()))
+                    {
+                        eof = true;
+                        break;
+                    }
+                    ESP_LOGE(TAG, "Connection closed before complete data was received");
+                    return abortWith(103);
+                }
+                ESP_LOGE(TAG, "HTTP read failed: %d", r);
+                return abortWith(103);
+            }
+
+            if (mCancel.load())
+                return 100;
+
+            if (!flushWriteBuf())
+                return abortWith(103);
+
+            if (eof)
+                break;
+        }
+    }
+    else
+    {
+        // Transparent gzip/zlib decompression into writeBuf (64 KB flash chunks in PSRAM).
+        std::unique_ptr<uint8_t, decltype(freeBuf)> httpBuf(
+#if CONFIG_SPIRAM
+            static_cast<uint8_t *>(heap_caps_malloc(kHttpReadSlice, MALLOC_CAP_SPIRAM)),
+#else
+            static_cast<uint8_t *>(heap_caps_malloc(kHttpReadSlice, MALLOC_CAP_DEFAULT)),
+#endif
+            freeBuf);
+        if (!httpBuf)
+            httpBuf.reset(static_cast<uint8_t *>(heap_caps_malloc(kHttpReadSlice, MALLOC_CAP_DEFAULT)));
+        CInflateStream inflate;
+        if (!httpBuf || !inflate.begin(CInflateStream::EFormat::Auto))
+            return abortWith(102);
+
+        bool headerChecked = false;
+        int16_t streamErr = 103;
+        auto onUnpacked = [&](const uint8_t *data, size_t size) -> bool
+        {
+            while (size > 0)
+            {
+                if (mCancel.load())
+                {
+                    streamErr = 100;
+                    return false;
+                }
+                const size_t space = bufSize - chunkLen;
+                const size_t take = std::min(space, size);
+                std::memcpy(writeBuf.get() + chunkLen, data, take);
+                chunkLen += take;
+                data += take;
+                size -= take;
+
+                if (!headerChecked && chunkLen >= kImageHeaderSize)
+                {
+                    if (!verifyImageHeader(writeBuf.get(), streamErr))
+                        return false;
+                    headerChecked = true;
+                }
+                if (chunkLen == bufSize)
+                {
+                    if (!headerChecked)
+                    {
+                        streamErr = 113;
+                        return false;
+                    }
+                    if (!flushWriteBuf())
+                    {
+                        streamErr = 103;
+                        return false;
+                    }
+                }
+            }
+            return true;
+        };
+
+        if (!inflate.feed(head, headLen, onUnpacked))
+            return (streamErr == 100) ? 100 : abortWith(streamErr);
+
+        bool eof = false;
+        timeouts = 0;
+        while (!mCancel.load() && !eof)
+        {
+            const int r = esp_http_client_read(http.get(),
+                                               reinterpret_cast<char *>(httpBuf.get()),
+                                               static_cast<int>(kHttpReadSlice));
+            if (r > 0)
+            {
+                timeouts = 0;
+                totalDownloaded += r;
+                if (!inflate.feed(httpBuf.get(), static_cast<size_t>(r), onUnpacked))
+                    return (streamErr == 100) ? 100 : abortWith(streamErr);
                 continue;
             }
             if (r == -ESP_ERR_HTTP_EAGAIN)
@@ -422,38 +615,13 @@ int16_t COTATask::updateImage()
         if (mCancel.load())
             return 100;
 
-        if (chunkLen > 0)
-        {
-            esp_err_t writeErr = ESP_OK;
-            {
-                RadioPauseGuard radioPause;
-                if (!otaActive)
-                {
-                    // An unfinished local ("ota" JSON) transfer keeps the SDK handle for the
-                    // passive slot, so esp_ota_begin would answer ESP_ERR_OTA_ALREADY_IN_PROGRESS
-                    // until reboot. A newly started HTTPS OTA replaces that session.
-                    COTASystem::abort();
-                    writeErr = esp_ota_begin(partition, OTA_WITH_SEQUENTIAL_WRITES, &otaHandle);
-                    if (writeErr == ESP_OK)
-                        otaActive = true;
-                }
-                if (writeErr == ESP_OK)
-                    writeErr = esp_ota_write(otaHandle, writeBuf.get(), chunkLen);
-            }
-            if (writeErr != ESP_OK)
-            {
-                ESP_LOGE(TAG, "OTA flash write failed: %s", esp_err_to_name(writeErr));
-                return abortWith(103);
-            }
-            totalWritten += static_cast<int>(chunkLen);
-            chunkLen = 0;
-            // Radio is already unpaused: progress packets queued by CLogicTask will transmit.
-            postOtaEvent(ESP_HTTPS_OTA_WRITE_FLASH, &totalWritten, sizeof(totalWritten));
-            vTaskDelay(1);
-        }
-
-        if (eof)
-            break;
+        if (!inflate.finish(onUnpacked))
+            return (streamErr == 100) ? 100 : abortWith(streamErr);
+        if (!headerChecked)
+            return abortWith(113);
+        if (!flushWriteBuf())
+            return abortWith(103);
+        inflate.reset();
     }
 
     if (mCancel.load())
