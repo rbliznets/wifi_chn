@@ -327,7 +327,7 @@ int16_t COTATask::updateImage()
     const int64_t contentLen = esp_http_client_get_content_length(http.get());
     mImageSize.store((contentLen > 0 && contentLen <= INT_MAX) ? static_cast<int>(contentLen) : -1);
 
-    // Peek the first 2 bytes to detect raw ESP32 image (0xE9) vs gzip (0x1F 0x8B) or zlib (0x78 xx).
+    // Peek the first 2 bytes to detect raw ESP32 image (0xE9) vs zlib (0x78 xx).
     uint8_t head[2] = {};
     size_t headLen = 0;
     unsigned timeouts = 0;
@@ -460,7 +460,7 @@ int16_t COTATask::updateImage()
     }
     else
     {
-        // Transparent gzip/zlib decompression into writeBuf (64 KB flash chunks in PSRAM).
+        // Transparent zlib decompression into writeBuf (64 KB flash chunks in PSRAM).
         std::unique_ptr<uint8_t, decltype(freeBuf)> httpBuf(
 #if CONFIG_SPIRAM
             static_cast<uint8_t *>(heap_caps_malloc(kHttpReadSlice, MALLOC_CAP_SPIRAM)),
@@ -471,7 +471,7 @@ int16_t COTATask::updateImage()
         if (!httpBuf)
             httpBuf.reset(static_cast<uint8_t *>(heap_caps_malloc(kHttpReadSlice, MALLOC_CAP_DEFAULT)));
         CInflateStream inflate;
-        if (!httpBuf || !inflate.begin(CInflateStream::EFormat::Auto))
+        if (!httpBuf || !inflate.begin())
             return abortWith(102);
 
         int16_t streamErr = 103;
