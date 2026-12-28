@@ -16,7 +16,6 @@
 #include "esp_https_ota.h"
 #include "esp_http_client.h"
 #include "esp_ota_ops.h"
-#include "esp_app_format.h"
 #include "esp_crt_bundle.h"
 #include "esp_heap_caps.h"
 #include "esp_pm.h"
@@ -43,8 +42,6 @@ constexpr int kReadTimeoutMs = 2000;
 constexpr unsigned kMaxReadTimeouts = 5; // 10 s total stall budget while polling cancel every 2 s.
 constexpr unsigned kMaxRedirects = 10;
 constexpr unsigned kMaxAuthRetries = 5;
-constexpr size_t kImageHeaderSize =
-    sizeof(esp_image_header_t) + sizeof(esp_image_segment_header_t) + sizeof(esp_app_desc_t);
 
 void postOtaEvent(int32_t eventId, const void *data = nullptr, size_t dataSize = 0)
 {
@@ -96,8 +93,8 @@ static void notifyOtaDrain(void *arg, esp_event_base_t, int32_t, void *)
 }
 } // namespace
 
-COTATask::COTATask(WiFiStation *parent, const char *file, onOtaProgress *progress, onOtaImageDesc *imageDesc)
-    : mParent(parent), mPath(file), mProgressCallback(progress), mImageDescCallback(imageDesc)
+COTATask::COTATask(WiFiStation *parent, const char *file, onOtaProgress *progress)
+    : mParent(parent), mPath(file), mProgressCallback(progress)
 {
 }
 
@@ -192,7 +189,7 @@ int16_t COTATask::updateImage()
     std::unique_ptr<uint8_t, decltype(freeBuf)> writeBuf(
         static_cast<uint8_t *>(heap_caps_malloc(bufSize, MALLOC_CAP_DEFAULT)), freeBuf);
 #endif
-    if (!writeBuf || bufSize < kImageHeaderSize)
+    if (!writeBuf)
         return 102;
 
     esp_http_client_config_t cfgHTTPS{};
@@ -363,35 +360,6 @@ int16_t COTATask::updateImage()
         return abortWith(103);
     }
 
-    auto verifyImageHeader = [this](const uint8_t *hdrBuf, int16_t &errCode) -> bool
-    {
-        const auto *imgHdr = reinterpret_cast<const esp_image_header_t *>(hdrBuf);
-        const auto *appDesc = reinterpret_cast<const esp_app_desc_t *>(
-            hdrBuf + sizeof(esp_image_header_t) + sizeof(esp_image_segment_header_t));
-        if (appDesc->magic_word != ESP_APP_DESC_MAGIC_WORD)
-        {
-            ESP_LOGE(TAG, "Incorrect app descriptor magic");
-            errCode = 113;
-            return false;
-        }
-#if CONFIG_ESP_HTTPS_OTA_VERIFY_SPI_MODE
-        const esp_app_desc_t *verifyDesc = appDesc;
-#else
-        const esp_app_desc_t *verifyDesc = nullptr;
-#endif
-        if (esp_ota_check_image_validity(ESP_PARTITION_TYPE_APP, imgHdr, verifyDesc) != ESP_OK)
-        {
-            errCode = 103;
-            return false;
-        }
-        if (mImageDescCallback != nullptr)
-        {
-            esp_app_desc_t desc = *appDesc;
-            mImageDescCallback(desc);
-        }
-        return true;
-    };
-
     size_t chunkLen = 0;
     uint64_t totalWritten = 0;
     int totalDownloaded = static_cast<int>(headLen);
@@ -441,33 +409,6 @@ int16_t COTATask::updateImage()
     {
         std::memcpy(writeBuf.get(), head, headLen);
         chunkLen = headLen;
-        // Read and verify the image header while the radio stays active.
-        timeouts = 0;
-        while (chunkLen < kImageHeaderSize && !mCancel.load())
-        {
-            const int r = esp_http_client_read(http.get(),
-                                               reinterpret_cast<char *>(writeBuf.get() + chunkLen),
-                                               static_cast<int>(kImageHeaderSize - chunkLen));
-            if (r > 0)
-            {
-                chunkLen += static_cast<size_t>(r);
-                timeouts = 0;
-                continue;
-            }
-            if (r == -ESP_ERR_HTTP_EAGAIN)
-            {
-                if (++timeouts >= kMaxReadTimeouts)
-                    return abortWith(113);
-                continue;
-            }
-            return abortWith(113);
-        }
-        if (mCancel.load())
-            return 100;
-
-        int16_t hdrErr = 103;
-        if (!verifyImageHeader(writeBuf.get(), hdrErr))
-            return abortWith(hdrErr);
 
         // Download each chunk over HTTPS with the radio active, and pause the radio only
         // for the flash write so OTA progress events and over-the-air commands keep working.
@@ -533,7 +474,6 @@ int16_t COTATask::updateImage()
         if (!httpBuf || !inflate.begin(CInflateStream::EFormat::Auto))
             return abortWith(102);
 
-        bool headerChecked = false;
         int16_t streamErr = 103;
         auto onUnpacked = [&](const uint8_t *data, size_t size) -> bool
         {
@@ -551,19 +491,8 @@ int16_t COTATask::updateImage()
                 data += take;
                 size -= take;
 
-                if (!headerChecked && chunkLen >= kImageHeaderSize)
-                {
-                    if (!verifyImageHeader(writeBuf.get(), streamErr))
-                        return false;
-                    headerChecked = true;
-                }
                 if (chunkLen == bufSize)
                 {
-                    if (!headerChecked)
-                    {
-                        streamErr = 113;
-                        return false;
-                    }
                     if (!flushWriteBuf())
                     {
                         streamErr = 103;
@@ -617,8 +546,6 @@ int16_t COTATask::updateImage()
 
         if (!inflate.finish(onUnpacked))
             return (streamErr == 100) ? 100 : abortWith(streamErr);
-        if (!headerChecked)
-            return abortWith(113);
         if (!flushWriteBuf())
             return abortWith(103);
         inflate.reset();

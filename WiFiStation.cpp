@@ -131,11 +131,12 @@ void WiFiStation::removeWriteEvent(onWriteEvent *event)
 
 bool WiFiStation::startOta(onOtaProgress *otaProgressCallback, const char *file, onOtaImageDesc *otaImageDesc)
 {
+    (void)otaImageDesc;
     std::lock_guard lock(mOtaMutex);
     if (mOTA != nullptr || mOtaStopping || file == nullptr)
         return false;
 
-    auto *ota = new (std::nothrow) COTATask(this, file, otaProgressCallback, otaImageDesc);
+    auto *ota = new (std::nothrow) COTATask(this, file, otaProgressCallback);
     if (ota == nullptr || !ota->start())
     {
         delete ota;

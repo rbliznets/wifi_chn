@@ -26,7 +26,6 @@ private:
 	WiFiStation *const mParent;
 	const std::string mPath;
 	onOtaProgress *const mProgressCallback;
-	onOtaImageDesc *const mImageDescCallback;
 	std::atomic<bool> mCancel{false};
 	std::atomic<int> mImageSize{0};
 	int mProgress = -1; // Only accessed by the default event task.
@@ -34,7 +33,7 @@ private:
 	int16_t updateImage();
 	void run() override;
 
-	COTATask(WiFiStation *parent, const char *file, onOtaProgress *progress, onOtaImageDesc *imageDesc);
+	COTATask(WiFiStation *parent, const char *file, onOtaProgress *progress);
 	bool start();
 	void cancel() { mCancel.store(true); }
 };
